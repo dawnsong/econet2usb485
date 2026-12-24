@@ -4,29 +4,76 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import struct
 import sys
 import time
 from collections.abc import Sequence
+from pathlib import Path
 
 import serial
+
+from econet_storage import (
+    DEFAULT_DATABASE_PATH,
+    connect_database,
+    create_run,
+    finish_run,
+    record_reading,
+)
 
 HEADER_SIZE = 14
 CRC_SIZE = 2
 READ_COMMAND = 0x1E
 ACK_COMMAND = 0x06
 NAK_COMMAND = 0x15
-DEFAULT_DATAPOINTS = (
-    "LOHTRTMP",
-    "UPHTRTMP",
-    "POWRWATT",
-    "HOTWATER",
-    "HEATCTRL",
-    "WHTRMODE",
-    "ALRMALRT",
-    "PRODMODN",
-    "PRODSERN",
-)
+DEFAULT_DATAPOINTS = {
+    "LOHTRTMP": "Lower tank temperature",
+    "UPHTRTMP": "Upper tank temperature",
+    "WHTRSETP": "Target water temperature",
+    "WHTRENAB": "Water heater enabled state",
+    "WHTRCNFG": "Water heater operating preset",
+    "POWRWATT": "Power consumption",
+    "HRSLOHTR": "Lower heating element runtime",
+    "HRSUPHTR": "Upper heating element runtime",
+    "HOTWATER": "Hot water availability",
+    "HEATCTRL": "Heating element state",
+    "WHTRMODE": "Current operating mode",
+    "VACA_NET": "Vacation setting",
+    "ALRMALRT": "Active alert count",
+    "ALARM_01": "Active alert 1",
+    "ALARM_02": "Active alert 2",
+    "ALARM_03": "Active alert 3",
+    "ALARM_04": "Active alert 4",
+    "ALARMH01": "Alarm history entry 1",
+    "ALARMH02": "Alarm history entry 2",
+    "SW_VERSN": "Software version",
+    "ALRMBEEP": "Beep on alarm setting",
+    "SCRNLOCK": "Screen adjustment lock setting",
+    "DISPUNIT": "Display temperature unit setting",
+    "PRODMODN": "Product model number",
+    "PRODSERN": "Product serial number",
+    "AMBIENTT": "Ambient temperature",
+    "EVAPTEMP": "Evaporator temperature",
+    "SUCTIONT": "Suction temperature",
+    "DISCTEMP": "Discharge temperature",
+    "HRS_COMP": "Compressor runtime",
+    "HRSLOFAN": "Fan low-speed runtime",
+    "HRSHIFAN": "Fan high-speed runtime",
+    "TOTALKWH": "Total energy consumption",
+    "I_RMSVAL": "AC current RMS",
+    "EXACTUAL": "Expansion valve position",
+    "EXVSUPER": "Expansion valve superheat",
+    "EXV_SHSP": "Expansion valve superheat setpoint",
+    "ENGYCURR": "Stored thermal energy",
+    "ENGYTOTL": "Thermal energy capacity",
+    "COMP_RLY": "Compressor state",
+    "DRESOVER": "Demand response override state",
+    "FAN_CTRL": "Fan speed",
+    "UNITTYPE": "Water heater unit type",
+    "CTA_MODE": "CTA-2045 mode",
+    "CTA_STAT": "CTA-2045 status",
+    "SWMVERSN": "Wi-Fi software version",
+}
 
 
 def crc16(data: bytes | bytearray, crc: int = 0) -> int:
@@ -49,7 +96,7 @@ def build_read_request(datapoint: str, dst_address: int, src_address: int) -> by
     if not 1 <= len(name) <= 8:
         raise ValueError("Datapoint names must be 1-8 ASCII characters")
 
-    payload = bytes((1, 1, 0, 0)) + name.ljust(8, b"\0")
+    payload = bytes((2, 1, 0, 0)) + name.ljust(8, b"\0")
     frame = (
         address_bytes(dst_address)
         + address_bytes(src_address)
@@ -121,6 +168,15 @@ def decode_response(payload: bytes) -> str:
     return f"type {value_type}: {payload.hex(' ')}"
 
 
+def decode_class2_response(payload: bytes) -> str:
+    if not payload:
+        return "empty response"
+    item_length = payload[0]
+    if item_length == 0 or item_length != len(payload) - 1:
+        return f"invalid Class 2 response length ({payload.hex(' ')})"
+    return decode_response(payload[1:])
+
+
 def frame_address(frame: bytes, offset: int) -> int:
     return ((frame[offset] & 0x7F) << 24) | (frame[offset + 1] << 16) | (
         frame[offset + 2] << 8
@@ -153,7 +209,7 @@ def read_datapoint(
             command = frame[13]
             payload = frame[HEADER_SIZE : HEADER_SIZE + frame[10]]
             if command == ACK_COMMAND:
-                return decode_response(payload)
+                return decode_class2_response(payload)
             if command == NAK_COMMAND:
                 return "device returned NAK"
     return None
@@ -188,9 +244,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--interval", type=float, default=30.0, help="seconds between polling rounds")
     parser.add_argument("--timeout", type=float, default=1.5, help="seconds to wait per datapoint")
     parser.add_argument(
+        "--database",
+        type=Path,
+        default=DEFAULT_DATABASE_PATH,
+        help=f"SQLite database path (default: {DEFAULT_DATABASE_PATH})",
+    )
+    parser.add_argument(
         "--datapoints",
         type=parse_datapoints,
-        default=DEFAULT_DATAPOINTS,
+        default=tuple(DEFAULT_DATAPOINTS),
         help="comma-separated EcoNet datapoint names",
     )
     return parser
@@ -204,6 +266,7 @@ def monitor(
     interval: float,
     timeout: float,
     datapoints: Sequence[str],
+    database_path: Path = DEFAULT_DATABASE_PATH,
 ) -> None:
     with serial.Serial(
         port=port_name,
@@ -213,20 +276,50 @@ def monitor(
         stopbits=serial.STOPBITS_ONE,
         timeout=0.1,
     ) as port:
-        print(
-            f"EcoNet read-only monitor on {port_name} at {baud} baud "
-            f"(heater 0x{dst_address:X}, client 0x{src_address:X}); Ctrl+C to stop."
-        )
-        while True:
-            round_started = time.monotonic()
-            for datapoint in datapoints:
-                value = read_datapoint(port, datapoint, dst_address, src_address, timeout)
-                result = value if value is not None else "no response"
-                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {datapoint}: {result}")
-                time.sleep(0.1)
-            remaining = interval - (time.monotonic() - round_started)
-            if remaining > 0:
-                time.sleep(remaining)
+        connection = connect_database(database_path, create=True)
+        run_id: str | None = None
+        try:
+            run_id = create_run(
+                connection,
+                port_name,
+                baud,
+                dst_address,
+                src_address,
+                interval,
+                timeout,
+            )
+            print(
+                f"EcoNet read-only monitor on {port_name} at {baud} baud "
+                f"(heater 0x{dst_address:X}, client 0x{src_address:X}); "
+                f"run {run_id}; database {database_path}; Ctrl+C to stop."
+            )
+            while True:
+                round_started = time.monotonic()
+                for datapoint in datapoints:
+                    value = read_datapoint(port, datapoint, dst_address, src_address, timeout)
+                    result = value if value is not None else "no response"
+                    description = DEFAULT_DATAPOINTS.get(datapoint, "Custom datapoint")
+                    record_reading(
+                        connection,
+                        run_id,
+                        datapoint,
+                        description,
+                        value,
+                    )
+                    print(
+                        f"{time.strftime('%Y-%m-%d %H:%M:%S')} "
+                        f"{datapoint}: {result} ({description})"
+                    )
+                    time.sleep(0.1)
+                remaining = interval - (time.monotonic() - round_started)
+                if remaining > 0:
+                    time.sleep(remaining)
+        finally:
+            try:
+                if run_id is not None:
+                    finish_run(connection, run_id)
+            finally:
+                connection.close()
 
 
 def main() -> int:
@@ -243,9 +336,13 @@ def main() -> int:
             args.interval,
             args.timeout,
             args.datapoints,
+            args.database,
         )
     except serial.SerialException as exc:
         print(f"Serial error: {exc}", file=sys.stderr)
+        return 1
+    except (sqlite3.Error, OSError) as exc:
+        print(f"Database error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("\nStopped.")
