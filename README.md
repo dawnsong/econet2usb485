@@ -42,7 +42,13 @@ For a live rolling chart of the compressor-cycle temperatures, target setpoint, 
 py .\econet_live_temperatures.py
 ```
 
-The chart follows the latest monitor run, refreshes every two seconds, shows the previous hour by default, and labels the x-axis in local time. It plots the four compressor-cycle temperatures by default; pass `--include-tank-temperatures` to add the target setpoint (`WHTRSETP`) and upper tank temperature (`UPHTRTMP`). Use `--run-id`, `--refresh-seconds`, `--window-minutes`, or `--database` to customize it.
+The chart follows the latest monitor run, refreshes every two seconds, shows the previous hour by default, and labels the x-axis in local time. To plot a fixed historical or future-started window, provide `--start-time` in local ISO 8601 time; `--window-minutes` sets its duration. For example:
+
+```powershell
+py .\econet_live_temperatures.py --start-time 2026-12-25T10:00:00 --window-minutes 60
+```
+
+It plots the four compressor-cycle temperatures by default; pass `--include-tank-temperatures` to add the target setpoint (`WHTRSETP`) and upper tank temperature (`UPHTRTMP`). Use `--run-id`, `--refresh-seconds`, `--window-minutes`, or `--database` to customize it.
 
 The script assumes a USB-RS485 adapter that presents a serial port and automatically handles RS485 transmit/receive direction. Amazon's product page was not accessible to verify this adapter's exact wiring or direction-control features. Connect the appliance's RJ11/RJ12 diagnostic pins by pin number, not wire color: pin 3 to RS485 B, pin 4 to A, and pin 5 to signal ground, as documented by the upstream project. Do not connect the appliance's 12 V pin to the USB adapter. Confirm voltage/pinout for your specific heater before wiring.
 

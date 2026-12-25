@@ -38,6 +38,16 @@ def positive_float(value: str) -> float:
     return number
 
 
+def parse_start_time(value: str) -> datetime:
+    try:
+        start_time = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "start time must be ISO 8601, e.g. 2026-12-25T10:00:00"
+        ) from exc
+    return start_time.astimezone()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -54,7 +64,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--window-minutes",
         type=positive_float,
         default=60.0,
-        help="rolling time window shown in the chart (default: 60 minutes)",
+        help="time window duration (default: 60 minutes)",
+    )
+    parser.add_argument(
+        "--start-time",
+        type=parse_start_time,
+        help="fixed window start in local time (ISO 8601; default: rolling window)",
     )
     parser.add_argument(
         "--refresh-seconds",
@@ -87,26 +102,29 @@ def load_temperature_series(
     run_id: str,
     start_time: datetime,
     include_tank_temperatures: bool = False,
+    end_time: datetime | None = None,
 ) -> dict[str, list[tuple[datetime, float]]]:
     datapoints = selected_datapoints(include_tank_temperatures)
     series = {datapoint: [] for datapoint in datapoints}
     placeholders = ", ".join("?" for _ in datapoints)
-    rows = connection.execute(
-        f"""
+    query = f"""
         SELECT timestamp, datapoint, value
         FROM readings
         WHERE run_id = ?
           AND timestamp >= ?
           AND status = 'ok'
           AND datapoint IN ({placeholders})
-        ORDER BY timestamp, reading_id
-        """,
-        (
-            run_id,
-            start_time.astimezone(timezone.utc).isoformat(timespec="microseconds"),
-            *datapoints,
-        ),
-    )
+    """
+    parameters: list[object] = [
+        run_id,
+        start_time.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+        *datapoints,
+    ]
+    if end_time is not None:
+        query += " AND timestamp < ?"
+        parameters.append(end_time.astimezone(timezone.utc).isoformat(timespec="microseconds"))
+    query += " ORDER BY timestamp, reading_id"
+    rows = connection.execute(query, parameters)
     for row in rows:
         try:
             value = float(row["value"])
@@ -125,6 +143,7 @@ def run_live_plot(
     window_minutes: float,
     refresh_seconds: float,
     include_tank_temperatures: bool = False,
+    start_time: datetime | None = None,
 ) -> None:
     try:
         import matplotlib.dates as mdates
@@ -158,7 +177,12 @@ def run_live_plot(
 
     def update(_frame: int) -> tuple:
         now = datetime.now(timezone.utc)
-        window_start = now - timedelta(minutes=window_minutes)
+        if start_time is None:
+            window_start = now - timedelta(minutes=window_minutes)
+            window_end = now
+        else:
+            window_start = start_time
+            window_end = start_time + timedelta(minutes=window_minutes)
         selected_run_id = run_id or latest_run_id(connection)
         if selected_run_id is None:
             axis.set_title("Waiting for a monitor run...")
@@ -172,6 +196,7 @@ def run_live_plot(
             selected_run_id,
             window_start,
             include_tank_temperatures,
+            window_end if start_time is not None else None,
         )
         values: list[float] = []
         for datapoint, line in lines.items():
@@ -183,7 +208,7 @@ def run_live_plot(
             values.extend(reading[1] for reading in readings)
 
         axis.set_title(f"Water-heater temperatures - run {selected_run_id}")
-        axis.set_xlim(window_start, now)
+        axis.set_xlim(window_start, window_end)
         if values:
             lower, upper = min(values), max(values)
             padding = max((upper - lower) * 0.1, 0.5)
@@ -228,6 +253,7 @@ def main() -> int:
             args.window_minutes,
             args.refresh_seconds,
             args.include_tank_temperatures,
+            args.start_time,
         )
         return 0
     except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:

@@ -1,3 +1,4 @@
+import argparse
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -9,6 +10,7 @@ from econet_live_temperatures import (
     build_parser,
     latest_run_id,
     load_temperature_series,
+    parse_start_time,
     selected_datapoints,
 )
 from econet_storage import connect_database, create_run, record_reading
@@ -29,6 +31,18 @@ class EcoNetLiveTemperatureTests(unittest.TestCase):
 
     def test_plot_defaults_to_one_hour(self) -> None:
         self.assertEqual(build_parser().parse_args([]).window_minutes, 60.0)
+
+    def test_start_time_without_offset_uses_local_timezone(self) -> None:
+        start_time = parse_start_time("2026-12-25T10:00:00")
+        expected_local_time = datetime.fromisoformat("2026-12-25T10:00:00").astimezone()
+        self.assertEqual(start_time, expected_local_time)
+        self.assertIsNotNone(start_time.utcoffset())
+        self.assertEqual(
+            parse_start_time("2026-12-25T10:00:00-05:00").utcoffset(),
+            timedelta(hours=-5),
+        )
+        with self.assertRaises(argparse.ArgumentTypeError):
+            parse_start_time("not-a-date")
 
     def test_loads_default_and_optional_temperature_series_for_run(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -80,6 +94,35 @@ class EcoNetLiveTemperatureTests(unittest.TestCase):
                         "DISCTEMP": 73.0,
                         "WHTRSETP": 74.0,
                         "UPHTRTMP": 75.0,
+                    },
+                )
+
+                connection.executemany(
+                    """
+                    INSERT INTO readings (
+                        run_id, timestamp, datapoint, description, value, status
+                    ) VALUES (?, ?, ?, ?, ?, 'ok')
+                    """,
+                    (
+                        (run_id, "2026-12-25T15:00:00.000000+00:00", "AMBIENTT", "Ambient", "60"),
+                        (run_id, "2026-12-25T15:30:00.000000+00:00", "SUCTIONT", "Suction", "61"),
+                        (run_id, "2026-12-25T16:00:00.000000+00:00", "EVAPTEMP", "Evaporator", "62"),
+                    ),
+                )
+                connection.commit()
+                window_series = load_temperature_series(
+                    connection,
+                    run_id,
+                    datetime.fromisoformat("2026-12-25T10:00:00-05:00"),
+                    end_time=datetime.fromisoformat("2026-12-25T11:00:00-05:00"),
+                )
+                self.assertEqual(
+                    {key: len(values) for key, values in window_series.items()},
+                    {
+                        "AMBIENTT": 1,
+                        "EVAPTEMP": 0,
+                        "SUCTIONT": 1,
+                        "DISCTEMP": 0,
                     },
                 )
             finally:
